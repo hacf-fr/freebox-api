@@ -78,7 +78,7 @@ class Freepybox:
         self.api_version: str = api_version
         self.timeout: int = timeout
         self._session: ClientSession
-        self._access: Access
+        self._access: Access | None = None
 
         # Define modules
         self.tv: Tv
@@ -122,12 +122,22 @@ class Freepybox:
         # load_default_certs() and load_verify_locations().
         ssl_ctx = await asyncio.to_thread(self._create_ssl_context, cafile=cert_path)
 
-        conn = TCPConnector(ssl_context=ssl_ctx)
-        self._session = ClientSession(connector=conn)
+        conn = TCPConnector(ssl=ssl_ctx)
+        session = ClientSession(connector=conn)
+        self._session = session
 
-        self._access = await self._get_freebox_access(
-            host, port, self.api_version, self.token_file, self.app_desc, self.timeout
-        )
+        try:
+            self._access = await self._get_freebox_access(
+                host,
+                port,
+                self.api_version,
+                self.token_file,
+                self.app_desc,
+                self.timeout,
+            )
+        except BaseException:
+            await session.close()
+            raise
 
         # Instantiate freebox modules
         self.tv = Tv(self._access)
@@ -161,11 +171,16 @@ class Freepybox:
         """
         Close the freebox session
         """
-        if not self._access:
+        access = self._access
+        if access is None:
             raise NotOpenError("Freebox is not open")
 
-        await self._access.post("login/logout")
-        await self._session.close()
+        session = self._session
+        self._access = None
+        try:
+            await access.post("login/logout")
+        finally:
+            await session.close()
 
     async def get_permissions(self) -> dict[str, bool] | None:
         """
