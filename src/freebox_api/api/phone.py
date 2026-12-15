@@ -3,6 +3,8 @@ Phone API.
 No public documentation available yet.
 """
 
+from typing import Any
+
 from freebox_api.access import Access
 
 
@@ -54,13 +56,13 @@ class Phone:
         """
         return await self._access.post("phone/dect_page_stop/")
 
-    async def start_fxs_ring(self):
+    async def start_fxs_ring(self) -> dict[str, Any]:
         """
         Start fxs ring
         """
         return await self._access.post("phone/fxs_ring_start/")
 
-    async def stop_fxs_ring(self):
+    async def stop_fxs_ring(self) -> dict[str, Any]:
         """
         Stop fxs ring
         """

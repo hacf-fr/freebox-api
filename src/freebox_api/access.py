@@ -6,12 +6,17 @@ from typing import Any
 from urllib.parse import urljoin
 
 from aiohttp import ClientSession
+from aiohttp import ClientWebSocketResponse
+from aiohttp import WSServerHandshakeError
 
 from freebox_api.exceptions import AuthorizationError
 from freebox_api.exceptions import HttpRequestError
 from freebox_api.exceptions import InsufficientPermissionsError
 
 logger = logging.getLogger(__name__)
+
+# First HTTP status of an error answer
+HTTP_ERROR_STATUS = 400
 
 
 class Access:
@@ -89,6 +94,9 @@ class Access:
     def _get_headers(self) -> dict[str, str | None]:
         return {"X-Fbx-App-Auth": self.session_token}
 
+    def _ws_headers(self) -> dict[str, str]:
+        return {"X-Fbx-App-Auth": self.session_token or ""}
+
     async def _perform_request(self, verb, end_url, **kwargs):
         """
         Perform the given request, refreshing the session token if needed
@@ -104,8 +112,14 @@ class Access:
         }
         resp = await verb(url, **request_params)
 
-        # Return response if content is not json
+        # Return response if content is not json (a file), unless it is an
+        # error page (the box restarting, a proxy...): raise then.
         if resp.content_type != "application/json":
+            if resp.status >= HTTP_ERROR_STATUS:
+                resp.release()
+                raise HttpRequestError(
+                    f"Request failed (HTTP {resp.status}, {resp.content_type})"
+                )
             return resp
 
         resp_data = await resp.json()
@@ -123,6 +137,30 @@ class Access:
             raise HttpRequestError(err_msg)
 
         return resp_data.get("result")
+
+    async def ws_connect(self, end_url: str, **kwargs: Any) -> ClientWebSocketResponse:
+        """
+        Open an authenticated WebSocket, renewing an expired session once.
+        kwargs are passed to aiohttp's ws_connect (heartbeat...).
+        """
+        if not self.session_token:
+            await self._refresh_session_token()
+        # https -> wss, http -> ws
+        url = "ws" + urljoin(self.base_url, end_url).removeprefix("http")
+        ws: ClientWebSocketResponse
+        try:
+            ws = await self.session.ws_connect(
+                url, headers=self._ws_headers(), **kwargs
+            )
+        except WSServerHandshakeError as err:
+            if err.status not in (401, 403):
+                raise
+            logger.debug("Invalid session")
+            await self._refresh_session_token()
+            ws = await self.session.ws_connect(
+                url, headers=self._ws_headers(), **kwargs
+            )
+        return ws
 
     async def get(
         self, end_url: str

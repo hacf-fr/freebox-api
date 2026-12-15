@@ -1,9 +1,12 @@
-comment: false
+comment:
+  layout: "condensed_header, condensed_files, condensed_footer"
+  behavior: default
+  require_changes: false
 coverage:
   status:
     project:
       default:
-        target: "40"
+        target: "100"
     patch:
       default:
         target: "100"
