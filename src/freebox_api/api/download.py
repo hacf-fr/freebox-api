@@ -516,6 +516,14 @@ class Download:
         """
         return await self._access.put("downloads/config/", downloads_configuration)
 
+    async def set_download_throttling(self, mode: str) -> dict[str, Any]:
+        """
+        Set the download speed mode now, whatever the schedule
+
+        mode : `str` – normal, slow, hibernate or schedule
+        """
+        return await self._access.put("downloads/throttling", {"throttling": mode})
+
     # Undocumented
     # TODO: working APIs ?
 

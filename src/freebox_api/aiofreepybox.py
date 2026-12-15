@@ -11,6 +11,7 @@ from urllib.parse import urljoin
 
 from aiohttp import ClientSession
 from aiohttp import ClientTimeout
+from aiohttp import ClientWebSocketResponse
 from aiohttp import TCPConnector
 
 import freebox_api
@@ -41,6 +42,7 @@ from freebox_api.api.tv import Tv
 from freebox_api.api.upnpav import Upnpav
 from freebox_api.api.upnpigd import Upnpigd
 from freebox_api.api.wifi import Wifi
+from freebox_api.exceptions import AppTokenMissingError
 from freebox_api.exceptions import AuthorizationError
 from freebox_api.exceptions import InvalidTokenError
 from freebox_api.exceptions import NotOpenError
@@ -60,6 +62,9 @@ DEFAULT_APP_DESC: dict[str, str] = {
 
 DEFAULT_TIMEOUT = 10
 
+# Freebox CA bundle, trusted with the system certificates
+CERTIFICATES_FILE: str = path.join(path.dirname(__file__), "freebox_certificates.pem")
+
 StrOrPath = Union[str, "PathLike[str]"]  # type TypeAlias but issues with <= py3.9
 
 logger = logging.getLogger(__name__)
@@ -78,6 +83,8 @@ class Freepybox:
         self.api_version: str = api_version
         self.timeout: int = timeout
         self._session: ClientSession
+        # False when open() got the caller's session: the caller closes it.
+        self._owns_session = True
         self._access: Access
 
         # Define modules
@@ -108,25 +115,49 @@ class Freepybox:
         self.upnpav: Upnpav
         self.upnpigd: Upnpigd
 
-    async def open(self, host: str, port: str) -> None:
+    async def open(
+        self,
+        host: str,
+        port: str,
+        *,
+        session: ClientSession | None = None,
+        request_token: bool = True,
+    ) -> None:
         """
         Open a session to the freebox, get a valid access module
         and instantiate freebox modules
+
+        session: an aiohttp session to use instead of a new one, for example
+        to set its connector (keep-alive) or trace hooks. It must trust the
+        Freebox certificates (see create_ssl_context()). The caller keeps
+        ownership: close() does not close it.
+
+        request_token: when False and no saved application token can be
+        used, raise AppTokenMissingError instead of asking for a new one
+        (which needs someone to accept it on the box).
         """
         if not self._is_app_desc_valid(self.app_desc):
             raise InvalidTokenError("Invalid application descriptor")
 
-        cert_path = path.join(path.dirname(__file__), "freebox_certificates.pem")
-
-        # Create SSL context in executor thread to avoid blocking I/O of
-        # load_default_certs() and load_verify_locations().
-        ssl_ctx = await asyncio.to_thread(self._create_ssl_context, cafile=cert_path)
-
-        conn = TCPConnector(ssl_context=ssl_ctx)
-        self._session = ClientSession(connector=conn)
+        if session is None:
+            # Create SSL context in executor thread to avoid blocking I/O of
+            # load_default_certs() and load_verify_locations().
+            ssl_ctx = await asyncio.to_thread(self.create_ssl_context)
+            conn = TCPConnector(ssl=ssl_ctx)
+            self._session = ClientSession(connector=conn)
+            self._owns_session = True
+        else:
+            self._session = session
+            self._owns_session = False
 
         self._access = await self._get_freebox_access(
-            host, port, self.api_version, self.token_file, self.app_desc, self.timeout
+            host,
+            port,
+            self.api_version,
+            self.token_file,
+            self.app_desc,
+            self.timeout,
+            request_token=request_token,
         )
 
         # Instantiate freebox modules
@@ -161,11 +192,12 @@ class Freepybox:
         """
         Close the freebox session
         """
-        if not self._access:
+        if not self._is_open():
             raise NotOpenError("Freebox is not open")
 
         await self._access.post("login/logout")
-        await self._session.close()
+        if self._owns_session:
+            await self._session.close()
 
     async def get_permissions(self) -> dict[str, bool] | None:
         """
@@ -181,14 +213,33 @@ class Freepybox:
         until the session token is refreshed.
         If the session has not been opened yet, returns None.
         """
-        if self._access:
+        if self._is_open():
             return await self._access.get_permissions()
         return None
 
+    async def ws_connect(
+        self, end_url: str = "ws/event", **kwargs: Any
+    ) -> ClientWebSocketResponse:
+        """
+        Open an authenticated WebSocket to the freebox (default: the event
+        notifications, https://dev.freebox.fr/sdk/os/#websocket-notifications).
+        kwargs are passed to aiohttp's ws_connect (heartbeat...).
+        """
+        if not self._is_open():
+            raise NotOpenError("Freebox is not open")
+        return await self._access.ws_connect(end_url, **kwargs)
+
+    def _is_open(self) -> bool:
+        """True once open() succeeded (_access is only declared before)."""
+        return getattr(self, "_access", None) is not None
+
     @staticmethod
-    def _create_ssl_context(cafile: str) -> ssl.SSLContext:
+    def create_ssl_context(cafile: str = CERTIFICATES_FILE) -> ssl.SSLContext:
         """
         Create an SSL context with system default certificates and the provided freebox CA file.
+
+        Blocking (it reads certificate files): call it in an executor thread
+        from asyncio code.
         """
 
         ssl_ctx = ssl.create_default_context()
@@ -200,6 +251,9 @@ class Freepybox:
 
         return ssl_ctx
 
+    # Kept for backward compatibility
+    _create_ssl_context = create_ssl_context
+
     async def _get_freebox_access(
         self,
         host: str,
@@ -208,6 +262,7 @@ class Freepybox:
         token_file: StrOrPath,
         app_desc: dict[str, str],
         timeout: int = DEFAULT_TIMEOUT,
+        request_token: bool = True,
     ) -> Access:
         """
         Returns an access object used for HTTP requests.
@@ -221,10 +276,16 @@ class Freepybox:
             self._readfile_app_token, token_file
         )
 
-        # If no valid token is stored then request a token to freebox api -
-        # Only for LAN connection
-        if app_token is None or file_app_desc != app_desc:
+        # The box binds a token to its app_id only: a new app_version or
+        # device_name keeps it valid. Otherwise request a token to freebox
+        # api - only for LAN connection.
+        if (
+            app_token is None
+            or (file_app_desc or {}).get("app_id") != app_desc["app_id"]
+        ):
             logger.info("No valid authorization file found")
+            if not request_token:
+                raise AppTokenMissingError("No valid application token")
 
             # Get application token from the freebox
             app_token, track_id = await self._get_app_token(base_url, app_desc, timeout)
@@ -247,7 +308,9 @@ class Freepybox:
                 elif status == "pending":
                     if not out_msg_flag:
                         out_msg_flag = True
-                        print("Please confirm the authentification on the freebox")
+                        logger.warning(
+                            "Please confirm the authentication on the freebox"
+                        )
                     await asyncio.sleep(1)
 
                 # timeout = authorization failed
@@ -352,6 +415,10 @@ class Freepybox:
                 return (app_token, track_id, app_desc)
 
         except FileNotFoundError:
+            return (None, None, None)
+        except (ValueError, KeyError, TypeError) as err:
+            # Truncated or corrupt file: handled like a missing one
+            logger.warning("Unreadable application token file ignored: %s", err)
             return (None, None, None)
 
     def _get_base_url(self, host: str, port: str, api_version: str) -> str:
